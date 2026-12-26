@@ -1,17 +1,29 @@
 package com.example;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ClickType;
@@ -21,15 +33,63 @@ import org.lwjgl.glfw.GLFW;
 
 public class PotionThrow implements ClientModInitializer {
     private static KeyMapping key;
+    private static boolean menuOn = true;
+    private static boolean small = true;
+    private static boolean lingering = true;
+    private static boolean walk = true;
+
+    // бросок и ходьба с меню: свой мир или разрешение от сервера
+    private static boolean allowed() {
+        return Minecraft.getInstance().hasSingleplayerServer()
+                || ClientPlayNetworking.canSend(ResourceLocation.fromNamespaceAndPath("potionthrow", "allow"));
+    }
+
+    private static Path config() {
+        return FabricLoader.getInstance().getConfigDir().resolve("potionthrow.properties");
+    }
+
+    private static void load() {
+        Properties p = new Properties();
+        try (Reader reader = Files.newBufferedReader(config())) {
+            p.load(reader);
+        } catch (IOException ignored) {
+            // файла ещё нет
+        }
+        menuOn = Boolean.parseBoolean(p.getProperty("menu", "true"));
+        small = Boolean.parseBoolean(p.getProperty("small", "true"));
+        lingering = Boolean.parseBoolean(p.getProperty("lingering", "true"));
+        walk = Boolean.parseBoolean(p.getProperty("walk", "true"));
+    }
+
+    private static void save() {
+        Properties p = new Properties();
+        p.setProperty("menu", String.valueOf(menuOn));
+        p.setProperty("small", String.valueOf(small));
+        p.setProperty("lingering", String.valueOf(lingering));
+        p.setProperty("walk", String.valueOf(walk));
+        try (Writer writer = Files.newBufferedWriter(config())) {
+            p.store(writer, null);
+        } catch (IOException ignored) {
+            // настройки останутся до выхода из игры
+        }
+    }
 
     @Override
     public void onInitializeClient() {
         key = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "Меню зелий", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_R, "Potion Throw"));
 
+        load();
+        KeyMapping settingsKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "Настройки", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_O, "Potion Throw"));
+
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            while (settingsKey.consumeClick()) {
+                if (client.screen == null) client.setScreen(new Settings());
+            }
             while (key.consumeClick()) {
-                if (client.player != null && client.screen == null && client.hasSingleplayerServer()) {
+                // меню только показывает зелья, поэтому открывается везде
+                if (client.player != null && client.screen == null && menuOn) {
                     Wheel wheel = new Wheel(client.player.getInventory());
                     if (!wheel.potions.isEmpty()) client.setScreen(wheel);
                 }
@@ -38,8 +98,8 @@ public class PotionThrow implements ClientModInitializer {
     }
 
     private static class Wheel extends Screen {
-        private static final int OUTER = 90;
-        private static final int INNER = 50;
+        private final int OUTER = small ? 65 : 90;
+        private final int INNER = small ? 35 : 50;
         final List<ItemStack> potions = new ArrayList<>();
         private final List<Integer> slots = new ArrayList<>();
         private final List<Integer> counts = new ArrayList<>();
@@ -49,7 +109,7 @@ public class PotionThrow implements ClientModInitializer {
             super(Component.literal("Зелья"));
             for (int slot = 0; slot < 36; slot++) {
                 ItemStack stack = inventory.getItem(slot);
-                if (!stack.is(Items.SPLASH_POTION) && !stack.is(Items.LINGERING_POTION)) continue;
+                if (!stack.is(Items.SPLASH_POTION) && !(lingering && stack.is(Items.LINGERING_POTION))) continue;
                 int same = -1;
                 for (int i = 0; i < potions.size(); i++) {
                     if (ItemStack.isSameItemSameComponents(potions.get(i), stack)) same = i;
@@ -104,7 +164,7 @@ public class PotionThrow implements ClientModInitializer {
                 g.drawCenteredString(font, String.valueOf(counts.get(i)), x, y + 6, 0xFFFFFFFF);
             }
 
-            g.drawCenteredString(font, "Наведи на зелье и отпусти клавишу", cx, cy + OUTER + 18, 0xFFAAAAAA);
+            g.drawCenteredString(font, allowed() ? "Наведи на зелье и отпусти клавишу" : "Только просмотр: сервер не разрешил бросок", cx, cy + OUTER + 18, 0xFFAAAAAA);
             if (selected >= 0) {
                 g.drawCenteredString(font, potions.get(selected).getHoverName(), cx, cy + OUTER + 6, 0xFFFFFFFF);
                 g.renderTooltip(font, potions.get(selected), mouseX, mouseY);
@@ -133,7 +193,53 @@ public class PotionThrow implements ClientModInitializer {
             Minecraft client = Minecraft.getInstance();
             int choice = selected;
             onClose();
-            if (choice >= 0) throwPotion(client, slots.get(choice));
+            if (choice >= 0 && allowed()) throwPotion(client, slots.get(choice));
+        }
+
+        // с открытым меню можно ходить, прыгать и бежать
+        @Override
+        public void tick() {
+            if (!walk || !allowed()) return;
+            hold(minecraft.options.keyUp);
+            hold(minecraft.options.keyDown);
+            hold(minecraft.options.keyLeft);
+            hold(minecraft.options.keyRight);
+            hold(minecraft.options.keyJump);
+            if (!minecraft.options.toggleSprint().get()) hold(minecraft.options.keySprint);
+        }
+
+        private void hold(KeyMapping mapping) {
+            InputConstants.Key bound = KeyBindingHelper.getBoundKeyOf(mapping);
+            if (bound.getType() != InputConstants.Type.KEYSYM) return;
+            mapping.setDown(InputConstants.isKeyDown(minecraft.getWindow().getWindow(), bound.getValue()));
+        }
+
+        @Override
+        public boolean isPauseScreen() {
+            return false;
+        }
+    }
+
+    private static class Settings extends Screen {
+        Settings() {
+            super(Component.literal("Настройки Potion Throw"));
+        }
+
+        @Override
+        protected void init() {
+            toggle(0, "Меню зелий", () -> menuOn, () -> menuOn = !menuOn);
+            toggle(1, "Маленький круг", () -> small, () -> small = !small);
+            toggle(2, "Оседающие зелья", () -> lingering, () -> lingering = !lingering);
+            toggle(3, "Ходьба с меню (нужно разрешение)", () -> walk, () -> walk = !walk);
+        }
+
+        private void toggle(int row, String name, BooleanSupplier value, Runnable flip) {
+            Supplier<Component> label = () -> Component.literal(name + ": " + (value.getAsBoolean() ? "вкл" : "выкл"));
+            addRenderableWidget(Button.builder(label.get(), button -> {
+                flip.run();
+                button.setMessage(label.get());
+                save();
+            }).bounds(width / 2 - 120, height / 2 - 50 + row * 24, 240, 20).build());
         }
 
         @Override
